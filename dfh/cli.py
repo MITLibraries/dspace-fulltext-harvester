@@ -8,7 +8,7 @@ import jsonlines
 from timdex_dataset_api.data_types import DatasetFulltext
 
 from dfh.config import configure_logger, configure_sentry
-from dfh.dspace import warm_dspace_auth
+from dfh.dspace import DSpaceClient
 from dfh.harvest import record_and_fulltext_iter
 from dfh.timdex_dataset import TIMDEXThesesRecords, get_timdex_dataset
 
@@ -114,8 +114,9 @@ def harvest(
         2. Use to retrieve fulltext from DSpace, yielding as another iterator
         3. Write record + fulltext to TIMDEX dataset or JSONLines as output
     """
-    # warm DSpace API authentication
-    warm_dspace_auth()
+    # authenticate up front to fail fast on bad credentials; shared by all workers
+    dspace_client = DSpaceClient.from_credentials()
+    dspace_client.authenticate()
 
     # init TIMDEXDataset instance, used for reading and writing
     timdex_dataset = get_timdex_dataset(dataset_location)
@@ -131,6 +132,7 @@ def harvest(
     # get iterator of DatasetFulltext instances, ready for writing
     records_and_fulltexts = record_and_fulltext_iter(
         records_and_bitstreams,
+        dspace_client,
         max_workers=workers,
     )
 

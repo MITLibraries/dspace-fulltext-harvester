@@ -26,3 +26,19 @@ class MissingTextBitstreamError(Exception):
 
     If we cannot find this bitstream UUID for any reason, this exception is raised.
     """
+
+
+class DSpaceAuthenticationError(Exception):
+    """Raised when DSpace authentication fails, e.g. invalid credentials."""
+
+
+class DSpaceAccessDeniedError(Exception):
+    """Raised when DSpace denies access (HTTP 403) to a resource.
+
+    This is a permanent condition for the authenticated user, e.g. a restricted or
+    embargoed bitstream, and should not be retried.
+    """
+
+
+class DSpaceRateLimitExhaustedError(RuntimeError):
+    """Raised when DSpace has been rate limiting requests for too long to continue."""

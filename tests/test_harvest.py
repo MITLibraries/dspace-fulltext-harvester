@@ -4,7 +4,13 @@ import pytest
 import requests
 from timdex_dataset_api.data_types import DatasetFulltext
 
+from dfh.exceptions import (
+    DSpaceAccessDeniedError,
+    DSpaceAuthenticationError,
+    DSpaceRateLimitExhaustedError,
+)
 from dfh.harvest import _get_record_with_fulltext, record_and_fulltext_iter
+from dfh.rate_limit import RateLimitGate
 
 RECORD_COUNT = 3
 RETRY_ATTEMPTS = 2
@@ -21,8 +27,15 @@ def record():
 
 
 @pytest.fixture
-def presigned_url():
-    return "https://s3.aws/mit-dspace/abc123"
+def signed_url():
+    return "https://cdn.example.com/abc123?Signature=xyz"
+
+
+@pytest.fixture
+def mock_dspace_client(signed_url):
+    client = mock.Mock(gate=RateLimitGate())
+    client.get_signed_url.return_value = signed_url
+    return client
 
 
 @pytest.fixture
@@ -34,25 +47,18 @@ def successful_fulltext_response():
 
 def test_record_and_fulltext_iter_yields_fulltext_dataset_row(
     record,
+    mock_dspace_client,
     successful_fulltext_response,
 ):
     records = iter([record] * RECORD_COUNT)
 
-    with (
-        mock.patch(
-            "dfh.harvest.get_dspace_client",
-            return_value="client",
-        ),
-        mock.patch(
-            "dfh.harvest.get_presigned_url_for_bitstream",
-            side_effect=lambda _client, uuid: f"https://s3.aws/mit-dspace/{uuid}",
-        ),
-        mock.patch(
-            "dfh.harvest.requests.get",
-            return_value=successful_fulltext_response,
-        ),
+    with mock.patch(
+        "dfh.harvest.requests.get",
+        return_value=successful_fulltext_response,
     ):
-        results = list(record_and_fulltext_iter(records, max_workers=1))
+        results = list(
+            record_and_fulltext_iter(records, mock_dspace_client, max_workers=1)
+        )
 
     assert len(results) == RECORD_COUNT
 
@@ -64,7 +70,9 @@ def test_record_and_fulltext_iter_yields_fulltext_dataset_row(
     assert result.fulltext == b"fulltext content"
 
 
-def test_record_and_fulltext_iter_bails_after_failure_rate_threshold(record):
+def test_record_and_fulltext_iter_bails_after_failure_rate_threshold(
+    record, mock_dspace_client
+):
     records = iter([record] * RECORD_COUNT)
     failed_result = DatasetFulltext(
         timdex_record_id=record["timdex_record_id"],
@@ -88,6 +96,7 @@ def test_record_and_fulltext_iter_bails_after_failure_rate_threshold(record):
         list(
             record_and_fulltext_iter(
                 records,
+                mock_dspace_client,
                 max_workers=1,
                 # set threshold low, so 3/3 failures will trigger
                 min_completed_records_threshold=2,
@@ -95,46 +104,77 @@ def test_record_and_fulltext_iter_bails_after_failure_rate_threshold(record):
         )
 
 
-def test_get_record_with_fulltext_retries_presigned_url_429(
+def test_record_and_fulltext_iter_pauses_all_workers_when_rate_limited(
     record,
-    presigned_url,
+    dspace_client,
+    mock_dspace_api,
+    make_response,
     successful_fulltext_response,
 ):
-    rate_limited_response = mock.Mock(status_code=429, text="Too Many Requests")
-    successful_presign_response = mock.Mock(status_code=200)
-    successful_presign_response.json.return_value = {"presignedUrl": presigned_url}
-    dspace_client = mock.Mock(API_ENDPOINT="https://dspace.mit.edu/server/api")
-    dspace_client.api_get.side_effect = [
-        rate_limited_response,  # first request fails
-        successful_presign_response,  # second is success
+    routes, calls = mock_dspace_api
+    signedurl_route = ("GET", "/core/bitstreams/abc123/signedurl")
+    routes[signedurl_route] = [
+        make_response(200, json_body={"presignedUrl": "https://cdn.example.com/1"}),
+        make_response(429, headers={"Retry-After": "900"}),
+        make_response(200, json_body={"presignedUrl": "https://cdn.example.com/2"}),
     ]
+    record_count = 20
 
-    with (
-        mock.patch(
-            "dfh.harvest._get_dspace_client_for_thread",
-            return_value=dspace_client,
-        ),
-        mock.patch(
-            "dfh.harvest.requests.get",
-            return_value=successful_fulltext_response,
-        ) as s3_get,
-        mock.patch("dfh.harvest.time.sleep") as sleep,
+    with mock.patch(
+        "dfh.harvest.requests.get",
+        return_value=successful_fulltext_response,
     ):
-        result = _get_record_with_fulltext(
-            record,
-            retry_attempts=RETRY_ATTEMPTS,
-            initial_backoff_seconds=0,
+        results = list(
+            record_and_fulltext_iter(
+                iter([record] * record_count), dspace_client, max_workers=4
+            )
         )
 
-    assert result.fulltext == b"fulltext content"
-    assert dspace_client.api_get.call_count == RETRY_ATTEMPTS
-    s3_get.assert_called_once()
-    sleep.assert_called_once_with(0)
+    assert len(results) == record_count
+    assert all(result.fulltext == b"fulltext content" for result in results)
+    assert dspace_client.gate.pause_count == 1
+    # one rate limited request, plus one successful request per record
+    signedurl_calls = [call for call in calls if call["path"] == signedurl_route[1]]
+    assert len(signedurl_calls) == record_count + 1
+    # authentication shared across all worker threads
+    assert len([call for call in calls if call["path"] == "/authn/login"]) == 1
 
 
-def test_get_record_with_fulltext_retries_s3_500(
+def test_get_record_with_fulltext_does_not_retry_access_denied(
     record,
-    presigned_url,
+    mock_dspace_client,
+):
+    mock_dspace_client.get_signed_url.side_effect = DSpaceAccessDeniedError("denied")
+
+    with mock.patch("dfh.harvest.time.sleep") as sleep:
+        result = _get_record_with_fulltext(record, mock_dspace_client)
+
+    assert result.fulltext is None
+    mock_dspace_client.get_signed_url.assert_called_once()
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DSpaceAuthenticationError("bad credentials"),
+        DSpaceRateLimitExhaustedError("blocked too long"),
+    ],
+)
+def test_get_record_with_fulltext_raises_harvest_ending_errors(
+    record,
+    mock_dspace_client,
+    error,
+):
+    mock_dspace_client.get_signed_url.side_effect = error
+
+    with pytest.raises(type(error)):
+        _get_record_with_fulltext(record, mock_dspace_client)
+
+
+def test_get_record_with_fulltext_retries_download_500(
+    record,
+    mock_dspace_client,
     successful_fulltext_response,
 ):
     failed_response = mock.Mock()
@@ -144,29 +184,22 @@ def test_get_record_with_fulltext_retries_s3_500(
 
     with (
         mock.patch(
-            "dfh.harvest._get_dspace_client_for_thread",
-            return_value="client",
-        ),
-        mock.patch(
-            "dfh.harvest.get_presigned_url_for_bitstream",
-            return_value=presigned_url,
-        ) as get_presigned_url,
-        mock.patch(
             "dfh.harvest.requests.get",
             side_effect=[
                 failed_response,  # first request fails
                 successful_fulltext_response,  # second is success
             ],
-        ) as s3_get,
+        ) as download_get,
         mock.patch("dfh.harvest.time.sleep") as sleep,
     ):
         result = _get_record_with_fulltext(
             record,
+            mock_dspace_client,
             retry_attempts=RETRY_ATTEMPTS,
             initial_backoff_seconds=0,
         )
 
     assert result.fulltext == b"fulltext content"
-    assert get_presigned_url.call_count == RETRY_ATTEMPTS
-    assert s3_get.call_count == RETRY_ATTEMPTS
+    assert mock_dspace_client.get_signed_url.call_count == RETRY_ATTEMPTS
+    assert download_get.call_count == RETRY_ATTEMPTS
     sleep.assert_called_once_with(0)

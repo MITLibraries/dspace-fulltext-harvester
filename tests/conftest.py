@@ -1,11 +1,19 @@
+import base64
 import json
+import time
 from pathlib import Path
+from unittest import mock
 
 import pytest
+import requests
 from click.testing import CliRunner
 from timdex_dataset_api import TIMDEXDataset
 
+from dfh.dspace import DSpaceClient
+from dfh.rate_limit import RateLimitGate
 from dfh.timdex_dataset import TIMDEXThesesRecords
+
+DSPACE_API_URL = "https://dspace.example.edu/server/api"
 
 
 @pytest.fixture(autouse=True)
@@ -98,3 +106,65 @@ def timdex_dataset(tmp_path):
 @pytest.fixture
 def timdex_theses_records(timdex_dataset):
     return TIMDEXThesesRecords(timdex_dataset=timdex_dataset)
+
+
+@pytest.fixture
+def make_response():
+    def _make_response(status_code=200, json_body=None, headers=None, text=""):
+        response = requests.Response()
+        response.status_code = status_code
+        if json_body is not None:
+            response.headers["Content-Type"] = "application/json"
+            response._content = json.dumps(json_body).encode()  # noqa: SLF001
+        else:
+            response._content = text.encode()  # noqa: SLF001
+        response.headers.update(headers or {})
+        return response
+
+    return _make_response
+
+
+@pytest.fixture
+def bearer_token():
+    payload = json.dumps({"exp": int(time.time()) + 1800}).encode()
+    encoded_payload = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+    return f"Bearer header.{encoded_payload}.signature"
+
+
+@pytest.fixture
+def mock_dspace_api(make_response, bearer_token):
+    """Patch requests.Session.request to route requests to queued fake responses.
+
+    Routes map (method, path) to a list of responses; responses are returned in order,
+    with the last one repeated.  Authentication routes succeed by default.
+    """
+    routes = {
+        ("GET", "/security/csrf"): [
+            make_response(204, headers={"DSPACE-XSRF-TOKEN": "csrf-token"})
+        ],
+        ("POST", "/authn/login"): [
+            make_response(200, headers={"Authorization": bearer_token})
+        ],
+    }
+    calls = []
+
+    def fake_request(session, method, url, **kwargs):
+        path = url.removeprefix(DSPACE_API_URL)
+        calls.append({"method": method, "path": path, "session": session, **kwargs})
+        queue = routes[(method, path)]
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+
+    with mock.patch.object(
+        requests.Session, "request", autospec=True, side_effect=fake_request
+    ):
+        yield routes, calls
+
+
+@pytest.fixture
+def dspace_client():
+    return DSpaceClient(
+        url=f"{DSPACE_API_URL}/",
+        user="test-user",
+        password="test-password",  # noqa: S106
+        gate=RateLimitGate(pause_seconds=0.01),
+    )
