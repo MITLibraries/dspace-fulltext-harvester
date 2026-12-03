@@ -4,7 +4,11 @@ import time
 import pytest
 import requests
 
-from dfh.dspace import DEFAULT_TOKEN_LIFETIME_SECONDS, DSpaceClient
+from dfh.dspace import (
+    DSPACE_TOKEN_DURATION,
+    DSPACE_TOKEN_REFRESH_MARGIN,
+    DSpaceClient,
+)
 from dfh.exceptions import DSpaceAccessDeniedError, DSpaceAuthenticationError
 
 SIGNED_URL_PATH = "/core/bitstreams/abc123/signedurl"
@@ -162,5 +166,7 @@ def test_unreadable_token_expiration_uses_default_lifetime(
     ]
     dspace_client.authenticate()
 
-    expected_refresh_at = time.time() + DEFAULT_TOKEN_LIFETIME_SECONDS
-    assert dspace_client._token_refresh_at == pytest.approx(expected_refresh_at, abs=300)  # noqa: SLF001
+    expected_refresh_at = (
+        time.time() + DSPACE_TOKEN_DURATION - DSPACE_TOKEN_REFRESH_MARGIN
+    )
+    assert dspace_client._token_refresh_at == pytest.approx(expected_refresh_at, abs=5)  # noqa: SLF001

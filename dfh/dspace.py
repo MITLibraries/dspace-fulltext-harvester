@@ -21,11 +21,11 @@ CSRF_RESPONSE_HEADER = "DSPACE-XSRF-TOKEN"
 CSRF_REQUEST_HEADER = "X-XSRF-TOKEN"
 WAF_ACTION_HEADER = "X-Amzn-Waf-Action"
 
-# re-authenticate before the bearer token expires
-TOKEN_REFRESH_MARGIN_SECONDS = 120
+# DSpace bearer token lifetime; used only if the expiration cannot be read from the token
+DSPACE_TOKEN_DURATION = 30 * 60  # 30 minutes
 
-# fallback token lifetime if expiration cannot be read from the token
-DEFAULT_TOKEN_LIFETIME_SECONDS = 25 * 60
+# subtracted from the token expiration, to re-authenticate before the token expires
+DSPACE_TOKEN_REFRESH_MARGIN = 2 * 60  # 2 minutes
 
 
 class DSpaceClient:
@@ -148,7 +148,7 @@ class DSpaceClient:
 
             self._token = token
             self._token_refresh_at = (
-                _get_token_expiration(token) - TOKEN_REFRESH_MARGIN_SECONDS
+                _get_token_expiration(token) - DSPACE_TOKEN_REFRESH_MARGIN
             )
             logger.debug(f"Authenticated with DSpace as '{self.user}'")
 
@@ -269,4 +269,4 @@ def _get_token_expiration(token: str) -> float:
         return float(json.loads(base64.urlsafe_b64decode(payload))["exp"])
     except Exception:  # noqa: BLE001
         logger.warning("Could not read expiration from DSpace token; using default")
-        return time.time() + DEFAULT_TOKEN_LIFETIME_SECONDS
+        return time.time() + DSPACE_TOKEN_DURATION
