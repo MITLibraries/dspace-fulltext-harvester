@@ -6,7 +6,9 @@ from dfh.exceptions import DSpaceRateLimitExhaustedError
 
 logger = logging.getLogger(__name__)
 
-# upper bound on a single condition wait, so blocked threads periodically re-check state
+# upper bound on a single condition wait, so blocked threads periodically re-check state;
+# a safety net that keeps the 'max_blocked_seconds' check running, and prevents waiting
+# forever on a probe thread that never calls record() (e.g. interrupted mid-request)
 MAX_WAIT_SLICE_SECONDS = 5.0
 
 
@@ -53,10 +55,40 @@ class RateLimitGate:
         return self._blocked_since is None
 
     def wait(self) -> None:
-        """Block until this thread may send a request."""
+        """Block until this thread may send a request.
+
+        If the gate is open, this returns immediately.  If closed, the thread loops until
+        the gate re-opens, it is chosen as the probe, or it gives up.  There is no fixed
+        wait time: a thread stays blocked for as long as DSpace is rate limiting, up to
+        'max_blocked_seconds'.
+
+        self._condition is a threading.Condition, which is a lock plus the ability to
+        sleep until woken:
+            - 'with self._condition' acquires the lock, so only one thread at a time reads
+              or changes the gate state
+            - 'self._condition.wait(timeout)' releases the lock and sleeps until another
+              thread calls notify_all() (done at the end of record()) or the timeout
+              passes, then re-acquires the lock before continuing
+
+        Each pass through the loop, a blocked thread does one of three things:
+            1. raises DSpaceRateLimitExhaustedError if the gate has been closed longer
+               than 'max_blocked_seconds'
+            2. returns as the probe, if no probe is in flight and the pause has elapsed
+            3. otherwise sleeps, then loops to re-check
+
+        The sleep 'timeout' is only how long until the next re-check, not how long the
+        thread is blocked overall.  It is capped at MAX_WAIT_SLICE_SECONDS, and is
+        shortened to end exactly when the pause elapses if that comes sooner.  When a
+        probe is in flight, threads are normally woken early by the probe's record().
+
+        Raises:
+            DSpaceRateLimitExhaustedError: if blocked longer than 'max_blocked_seconds'
+        """
         with self._condition:
             while self._blocked_since is not None:
                 now = time.monotonic()
+
+                # 1. give up if blocked too long overall
                 blocked_seconds = now - self._blocked_since
                 if blocked_seconds > self.max_blocked_seconds:
                     raise DSpaceRateLimitExhaustedError(
@@ -64,10 +96,15 @@ class RateLimitGate:
                         f"{blocked_seconds:.0f}s, exceeding the max of "
                         f"{self.max_blocked_seconds:.0f}s"
                     )
+
+                # 2. pause has elapsed and no probe in flight: this thread is the probe
                 if self._probe_thread is None and now >= self._resume_at:
                     self._probe_thread = threading.get_ident()
                     logger.info("Sending probe request to check if rate limiting lifted")
                     return
+
+                # 3. sleep until the next re-check; if no probe is in flight, wake no
+                # later than when the pause elapses so a probe can be sent promptly
                 timeout = MAX_WAIT_SLICE_SECONDS
                 if self._probe_thread is None:
                     timeout = min(self._resume_at - now, timeout)

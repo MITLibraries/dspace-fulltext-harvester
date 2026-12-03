@@ -227,7 +227,11 @@ class DSpaceClient:
         data: dict | None = None,
         headers: dict | None = None,
     ) -> requests.Response:
-        """Custom wrapper to submit API requests, handling DSpace 429 rate limiting."""
+        """Custom wrapper to submit API requests, handling DSpace 429 rate limiting.
+
+        Every gate.wait() must be followed by a gate.record(), including on errors, so the
+        gate always learns the outcome of a probe request and can release other threads.
+        """
         while True:
             self.gate.wait()
             try:
